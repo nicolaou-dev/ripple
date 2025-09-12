@@ -1,3 +1,6 @@
+use bs58::Alphabet;
+use ed25519_dalek::SigningKey;
+
 pub struct JsonRPCClient {
     url: String,
     client: reqwest::Client,
@@ -78,8 +81,8 @@ pub struct Payment {
     account: String,
     #[serde(rename = "Destination")]
     destination: String,
-    #[serde(rename = "DeliverMax")]
-    deliver_max: Amount,
+    #[serde(rename = "Amount")]
+    amount: Amount,
     #[serde(rename = "Fee")]
     fee: String,
     #[serde(rename = "Flags")]
@@ -90,6 +93,12 @@ pub struct Payment {
 pub enum Amount {
     XRP(String),
     Token(Token),
+}
+
+#[derive(Debug)]
+pub struct KeyPair {
+    pub private_key: Vec<u8>,
+    pub public_key: Vec<u8>,
 }
 
 impl JsonRPCClient {
@@ -150,7 +159,7 @@ impl JsonRPCClient {
             transaction_type: "Payment".to_string(),
             account: sender.to_string(),
             destination: destination.to_string(),
-            deliver_max: Amount::XRP(drops.to_string()),
+            amount: Amount::XRP(drops.to_string()),
             fee: "12".to_string(),
             sequence: account.result.account_data.sequence,
         })
@@ -168,10 +177,71 @@ impl JsonRPCClient {
             transaction_type: "Payment".to_string(),
             account: sender.to_string(),
             destination: destination.to_string(),
-            deliver_max: Amount::Token(token),
+            amount: Amount::Token(token),
             fee: "12".to_string(),
             sequence: account.result.account_data.sequence,
         })
+    }
+
+    pub fn convert_secret_to_keypair(&self, secret: &str) -> anyhow::Result<KeyPair> {
+        // Only handles ed25519 for now
+        let signing_key = self.convert_ed25519_secret_to_signing_key(secret)?;
+        let verifying_key = signing_key.verifying_key();
+        Ok(KeyPair {
+            private_key: signing_key.to_bytes().to_vec(),
+            public_key: verifying_key.to_bytes().to_vec(),
+        })
+    }
+
+    fn convert_ed25519_secret_to_signing_key(&self, secret: &str) -> anyhow::Result<SigningKey> {
+        const XRPL_ALPHABET: Alphabet = *bs58::Alphabet::RIPPLE;
+        const ED25519_SEED_PREFIX: [u8; 3] = [0x01, 0xE1, 0x4B];
+        const PREFIX_LEN: usize = ED25519_SEED_PREFIX.len();
+
+        let decoded = bs58::decode(secret)
+            .with_alphabet(&XRPL_ALPHABET)
+            .with_check(None)
+            .into_vec()?;
+
+        let entropy = if decoded[..PREFIX_LEN] != ED25519_SEED_PREFIX {
+            return Err(anyhow::anyhow!(
+                "Invalid XRPL secret format - prefix mismatch: expected {:02x?}, got {:02x?}",
+                ED25519_SEED_PREFIX,
+                &decoded[..PREFIX_LEN]
+            ));
+        } else {
+            decoded[PREFIX_LEN..].to_vec()
+        };
+
+        let entropy: [u8; 32] = {
+            let mut arr = [0u8; 32];
+            arr[0..16].copy_from_slice(&entropy);
+            arr
+        };
+
+        let signing_key: SigningKey = SigningKey::from_bytes(&entropy);
+
+        Ok(signing_key)
+    }
+}
+
+pub struct TestCredentials {
+    pub address: String,
+    pub secret: String,
+}
+
+impl Default for TestCredentials {
+    fn default() -> Self {
+        let address = "rKWSHJs8A8KAYjKR8Tw5dZYf6QRZqSHwcq";
+        let secret = "sEdS7STJm8bjpVWn44taaS1YLJ17CZp";
+
+        let _initial_xrp = 10.0;
+        let _initial_sequence = 10557008;
+
+        Self {
+            address: address.to_string(),
+            secret: secret.to_string(),
+        }
     }
 }
 
@@ -202,7 +272,7 @@ mod tests {
             )
             .await
             .expect("Failed to create payment");
-        assert_eq!(drops.deliver_max, Amount::XRP("10500000".to_string()));
+        assert_eq!(drops.amount, Amount::XRP("10500000".to_string()));
     }
 
     #[tokio::test]
@@ -223,7 +293,7 @@ mod tests {
             .expect("Failed to create token payment");
 
         assert_eq!(
-            token.deliver_max,
+            token.amount,
             Amount::Token(Token {
                 currency: "USD".to_string(),
                 issuer: "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe".to_string(),
@@ -242,5 +312,26 @@ mod tests {
             .expect("Failed to get account info");
         assert_eq!(result.result.account_data.account, account);
         assert!(result.result.account_data.balance.parse::<f64>().unwrap() > 0.0);
+    }
+    #[test]
+    fn test_convert_secret_to_keypair() {
+        let client = JsonRPCClient::new("test");
+        let test_credentials = TestCredentials::default();
+
+        let keypair = client
+            .convert_secret_to_keypair(&test_credentials.secret)
+            .expect("Failed to convert secret to keypair");
+
+        // Test the KeyPair structure. Our secret is ed25519, so we expect 32 bytes for both keys.
+        assert_eq!(
+            keypair.private_key.len(),
+            32,
+            "ED25519 private key should be 32 bytes"
+        );
+        assert_eq!(
+            keypair.public_key.len(),
+            32,
+            "ED25519 public key should be 32 bytes"
+        );
     }
 }
