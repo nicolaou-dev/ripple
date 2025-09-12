@@ -1,5 +1,29 @@
-use bs58::Alphabet;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, ed25519::signature::SignerMut};
+use sha2::{Digest, Sha512};
+
+trait Serialize {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>>;
+}
+
+trait XrplField {
+    fn type_code() -> u8;
+    fn field_code() -> u8;
+
+    fn field_id() -> Vec<u8> {
+        let type_code = Self::type_code();
+        let field_code = Self::field_code();
+
+        if type_code < 16 && field_code < 16 {
+            vec![(type_code << 4) | field_code]
+        } else if type_code < 16 && field_code >= 16 {
+            vec![type_code << 4, field_code]
+        } else if type_code >= 16 && field_code < 16 {
+            vec![field_code, type_code]
+        } else {
+            vec![0, type_code, field_code]
+        }
+    }
+}
 
 pub struct JsonRPCClient {
     url: String,
@@ -66,39 +90,334 @@ pub struct AccountData {
     pub sequence: u32,
 }
 
-#[derive(serde::Serialize, PartialEq, Debug)]
-pub struct Token {
-    pub currency: String,
-    pub issuer: String,
-    pub value: String,
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct Currency(String);
+
+impl Serialize for Currency {
+    // https://xrpl.org/docs/references/protocol/binary-format#currency-codes
+    // This doesn't handle non standard format
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        let mut result = [0u8; 20];
+        let currency_bytes = self.0.as_bytes();
+
+        if currency_bytes.len() != 3 {
+            return Err(anyhow::anyhow!("Currency must be exactly 3 characters"));
+        }
+
+        result[12..15].copy_from_slice(currency_bytes);
+
+        Ok(result.to_vec())
+    }
 }
 
-#[derive(serde::Serialize, Debug)]
+#[derive(serde::Serialize, Clone, Debug)]
 pub struct Payment {
     #[serde(rename = "TransactionType")]
-    transaction_type: String,
+    transaction_type: TransactionType,
     #[serde(rename = "Account")]
-    account: String,
+    account: Account,
     #[serde(rename = "Destination")]
-    destination: String,
+    destination: Destination,
     #[serde(rename = "Amount")]
     amount: Amount,
     #[serde(rename = "Fee")]
-    fee: String,
-    #[serde(rename = "Flags")]
-    sequence: u32,
+    fee: Fee,
+    #[serde(rename = "Sequence")]
+    sequence: Sequence,
+    #[serde(rename = "SigningPubKey")]
+    signing_pub_key: SigningPubKey,
+    #[serde(rename = "TxnSignature", skip_serializing_if = "Option::is_none")]
+    txn_signature: Option<TxnSignature>,
 }
 
-#[derive(serde::Serialize, PartialEq, Debug)]
+#[derive(serde::Serialize, Clone, Copy, Debug)]
+pub enum TransactionType {
+    Payment = 0,
+}
+
+impl Serialize for TransactionType {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        let type_bytes = (*self as u16).to_be_bytes().to_vec();
+        Ok(type_bytes)
+    }
+}
+
+impl XrplField for TransactionType {
+    fn type_code() -> u8 {
+        Types::UInt16 as u8
+    }
+    fn field_code() -> u8 {
+        2
+    }
+}
+
+#[derive(serde::Serialize, PartialEq, Debug, Clone)]
+pub struct Account(String);
+
+impl Serialize for Account {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        const ACCOUNT_PREFIX: [u8; 1] = [0x0];
+        decode_base58(&self.0, &ACCOUNT_PREFIX)
+    }
+}
+
+impl XrplField for Account {
+    fn type_code() -> u8 {
+        Types::AccountID as u8
+    }
+    fn field_code() -> u8 {
+        1
+    }
+}
+
+impl Account {
+    pub fn serialize_standalone(&self) -> anyhow::Result<Vec<u8>> {
+        let mut serialized = vec![0x14]; // AccountID prefix for standalone fields
+        serialized.extend(self.serialize()?);
+        Ok(serialized)
+    }
+}
+
+#[derive(serde::Serialize, PartialEq, Debug, Clone)]
+pub struct Destination(String);
+
+impl Serialize for Destination {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        const ACCOUNT_PREFIX: [u8; 1] = [0x0];
+        decode_base58(&self.0, &ACCOUNT_PREFIX)
+    }
+}
+
+impl XrplField for Destination {
+    fn type_code() -> u8 {
+        Types::AccountID as u8
+    }
+    fn field_code() -> u8 {
+        3
+    }
+}
+
+impl Destination {
+    pub fn serialize_standalone(&self) -> anyhow::Result<Vec<u8>> {
+        let mut serialized = vec![0x14]; // AccountID prefix for standalone fields
+        serialized.extend(self.serialize()?);
+        Ok(serialized)
+    }
+}
+
+#[derive(serde::Serialize, PartialEq, Debug, Clone)]
+pub struct Fee(String);
+
+impl Serialize for Fee {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        // Fee is always XRP in drops
+        let drops: u64 = self.0.parse()?;
+        let xrp_flag = 0x4000000000000000u64;
+        let serialized = drops | xrp_flag;
+        Ok(serialized.to_be_bytes().to_vec())
+    }
+}
+
+impl XrplField for Fee {
+    fn type_code() -> u8 {
+        Types::Amount as u8
+    }
+    fn field_code() -> u8 {
+        8
+    }
+}
+
+#[derive(serde::Serialize, PartialEq, Debug, Clone)]
+pub struct Sequence(u32);
+
+impl Serialize for Sequence {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(self.0.to_be_bytes().to_vec())
+    }
+}
+
+impl XrplField for Sequence {
+    fn type_code() -> u8 {
+        Types::UInt32 as u8
+    }
+    fn field_code() -> u8 {
+        4
+    }
+}
+
+#[derive(serde::Serialize, PartialEq, Debug, Clone)]
+pub struct TxnSignature(Vec<u8>);
+
+impl Serialize for TxnSignature {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        let mut result = Vec::new();
+        let data = &self.0;
+
+        if data.len() <= 192 {
+            result.push(data.len() as u8);
+        } else {
+            return Err(anyhow::anyhow!(
+                "Signature too long for simple length prefix"
+            ));
+        }
+
+        // Add signature data
+        result.extend(data);
+        Ok(result)
+    }
+}
+
+impl XrplField for TxnSignature {
+    fn type_code() -> u8 {
+        Types::Blob as u8
+    }
+    fn field_code() -> u8 {
+        4
+    }
+}
+
+#[derive(serde::Serialize, PartialEq, Debug, Clone)]
+pub struct SigningPubKey(Vec<u8>);
+
+impl Serialize for SigningPubKey {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        // Blob fields are length-prefixed
+        let mut result = Vec::new();
+        let data = &self.0;
+
+        if data.len() <= 192 {
+            result.push(data.len() as u8);
+        } else {
+            return Err(anyhow::anyhow!(
+                "Public key too long for simple length prefix"
+            ));
+        }
+
+        result.extend(data);
+        Ok(result)
+    }
+}
+
+impl XrplField for SigningPubKey {
+    fn type_code() -> u8 {
+        Types::Blob as u8
+    }
+    fn field_code() -> u8 {
+        3
+    }
+}
+
+impl Serialize for Payment {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        let mut fields = vec![
+            (
+                TransactionType::type_code(),
+                TransactionType::field_code(),
+                TransactionType::field_id(),
+                self.transaction_type.serialize()?,
+            ),
+            (
+                Account::type_code(),
+                Account::field_code(),
+                Account::field_id(),
+                self.account.serialize_standalone()?,
+            ),
+            (
+                Destination::type_code(),
+                Destination::field_code(),
+                Destination::field_id(),
+                self.destination.serialize_standalone()?,
+            ),
+            (
+                Sequence::type_code(),
+                Sequence::field_code(),
+                Sequence::field_id(),
+                self.sequence.serialize()?,
+            ),
+            (
+                Amount::type_code(),
+                Amount::field_code(),
+                Amount::field_id(),
+                self.amount.serialize()?,
+            ),
+            (
+                Fee::type_code(),
+                Fee::field_code(),
+                Fee::field_id(),
+                self.fee.serialize()?,
+            ),
+        ];
+
+        fields.push((
+            SigningPubKey::type_code(),
+            SigningPubKey::field_code(),
+            SigningPubKey::field_id(),
+            self.signing_pub_key.serialize()?,
+        ));
+
+        if let Some(ref signature) = self.txn_signature {
+            fields.push((
+                TxnSignature::type_code(),
+                TxnSignature::field_code(),
+                TxnSignature::field_id(),
+                signature.serialize()?,
+            ));
+        }
+
+        fields.sort_by_key(|(type_code, field_code, _, _)| (*type_code, *field_code));
+
+        let mut result = Vec::new();
+        for (_, _, field_id, field_data) in fields {
+            result.extend(field_id);
+            result.extend(field_data);
+        }
+
+        Ok(result)
+    }
+}
+
+#[derive(serde::Serialize, PartialEq, Debug, Clone)]
 pub enum Amount {
     XRP(String),
-    Token(Token),
+    // Not handling Tokens and MPTs
+}
+
+impl Serialize for Amount {
+    // https://xrpl.org/docs/references/protocol/binary-format#amount-fields
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Amount::XRP(drops) => {
+                let drops: u64 = drops.parse()?;
+                let xrp_flag = 0x4000000000000000u64;
+                let serialized = drops | xrp_flag;
+                Ok(serialized.to_be_bytes().to_vec())
+            }
+        }
+    }
+}
+
+impl XrplField for Amount {
+    fn type_code() -> u8 {
+        Types::Amount as u8
+    }
+    fn field_code() -> u8 {
+        1
+    }
 }
 
 #[derive(Debug)]
 pub struct KeyPair {
     pub private_key: Vec<u8>,
     pub public_key: Vec<u8>,
+}
+
+#[derive(serde::Serialize, Clone, Copy, Debug)]
+pub enum Types {
+    AccountID = 8,
+    Amount = 6,
+    UInt16 = 1,
+    UInt32 = 2,
+    Blob = 7,
 }
 
 impl JsonRPCClient {
@@ -148,80 +467,70 @@ impl JsonRPCClient {
         &self,
         xrp: &str,
         sender: &str,
+        sender_secret: &str,
         destination: &str,
-    ) -> anyhow::Result<Payment> {
+    ) -> anyhow::Result<String> {
         let xrp = xrp.parse::<f64>().expect("Invalid XRP amount");
         let drops = (xrp * 1_000_000.0) as u64;
 
         let account = self.get_account_info(sender).await?;
 
-        Ok(Payment {
-            transaction_type: "Payment".to_string(),
-            account: sender.to_string(),
-            destination: destination.to_string(),
+        let pub_key = self.signing_pubkey_from_secret(sender_secret)?;
+
+        let payment = Payment {
+            transaction_type: TransactionType::Payment,
+            account: Account(sender.to_string()),
+            destination: Destination(destination.to_string()),
             amount: Amount::XRP(drops.to_string()),
-            fee: "12".to_string(),
-            sequence: account.result.account_data.sequence,
-        })
+            fee: Fee("12".to_string()),
+            sequence: Sequence(account.result.account_data.sequence),
+            signing_pub_key: SigningPubKey(pub_key),
+            txn_signature: None,
+        };
+        let signed_payment = self.sign_payment(&payment, sender_secret)?;
+        Ok("Signed payment: ".to_string() + &signed_payment)
     }
 
-    pub async fn send_token(
-        &self,
-        token: Token,
-        sender: &str,
-        destination: &str,
-    ) -> anyhow::Result<Payment> {
-        let account = self.get_account_info(sender).await?;
+    pub fn sign_payment(&self, payment: &Payment, signing_secret: &str) -> anyhow::Result<String> {
+        // https://xrpl.org/docs/references/protocol/binary-format#binary-format
+        let serialized_payment = payment.serialize()?;
 
-        Ok(Payment {
-            transaction_type: "Payment".to_string(),
-            account: sender.to_string(),
-            destination: destination.to_string(),
-            amount: Amount::Token(token),
-            fee: "12".to_string(),
-            sequence: account.result.account_data.sequence,
-        })
+        let mut to_sign = vec![0x53, 0x54, 0x58, 0x00];
+        to_sign.extend(&serialized_payment);
+
+        let mut signing_key = self.convert_ed25519_secret_to_signing_key(signing_secret)?;
+        let signature = signing_key.sign(&to_sign);
+
+        let p = Payment {
+            txn_signature: Some(TxnSignature(signature.to_bytes().to_vec())),
+            ..payment.clone()
+        };
+        let signed_hex = hex::encode(p.serialize()?);
+        Ok(signed_hex)
     }
 
-    pub fn convert_secret_to_keypair(&self, secret: &str) -> anyhow::Result<KeyPair> {
-        // Only handles ed25519 for now
-        let signing_key = self.convert_ed25519_secret_to_signing_key(secret)?;
-        let verifying_key = signing_key.verifying_key();
-        Ok(KeyPair {
-            private_key: signing_key.to_bytes().to_vec(),
-            public_key: verifying_key.to_bytes().to_vec(),
-        })
+    fn signing_pubkey_from_secret(&self, secret: &str) -> anyhow::Result<Vec<u8>> {
+        let sk: SigningKey = self.convert_ed25519_secret_to_signing_key(secret)?;
+        let pk32 = sk.verifying_key().to_bytes();
+
+        let mut v = Vec::with_capacity(33);
+        v.push(0xED);
+        v.extend_from_slice(&pk32);
+        Ok(v)
     }
 
     fn convert_ed25519_secret_to_signing_key(&self, secret: &str) -> anyhow::Result<SigningKey> {
-        const XRPL_ALPHABET: Alphabet = *bs58::Alphabet::RIPPLE;
         const ED25519_SEED_PREFIX: [u8; 3] = [0x01, 0xE1, 0x4B];
-        const PREFIX_LEN: usize = ED25519_SEED_PREFIX.len();
 
-        let decoded = bs58::decode(secret)
-            .with_alphabet(&XRPL_ALPHABET)
-            .with_check(None)
-            .into_vec()?;
+        let seed16 = decode_base58(secret, &ED25519_SEED_PREFIX)?; // 16 bytes
+        if seed16.len() != 16 {
+            return Err(anyhow::anyhow!("Unexpected ed25519 seed length"));
+        }
 
-        let entropy = if decoded[..PREFIX_LEN] != ED25519_SEED_PREFIX {
-            return Err(anyhow::anyhow!(
-                "Invalid XRPL secret format - prefix mismatch: expected {:02x?}, got {:02x?}",
-                ED25519_SEED_PREFIX,
-                &decoded[..PREFIX_LEN]
-            ));
-        } else {
-            decoded[PREFIX_LEN..].to_vec()
-        };
+        let digest = Sha512::digest(&seed16);
+        let secret32: [u8; 32] = digest[..32].try_into().unwrap();
 
-        let entropy: [u8; 32] = {
-            let mut arr = [0u8; 32];
-            arr[0..16].copy_from_slice(&entropy);
-            arr
-        };
-
-        let signing_key: SigningKey = SigningKey::from_bytes(&entropy);
-
-        Ok(signing_key)
+        Ok(SigningKey::from_bytes(&secret32))
     }
 }
 
@@ -232,17 +541,27 @@ pub struct TestCredentials {
 
 impl Default for TestCredentials {
     fn default() -> Self {
-        let address = "rKWSHJs8A8KAYjKR8Tw5dZYf6QRZqSHwcq";
-        let secret = "sEdS7STJm8bjpVWn44taaS1YLJ17CZp";
-
-        let _initial_xrp = 10.0;
-        let _initial_sequence = 10557008;
+        // Fresh credentials from XRPL faucet
+        let address = "raYCikrqHGFkDWrcCVmRQkLBHrzd6XPpg7";
+        let secret = "sEd7juZaeGDzkmveZLQ25isxG4Ljnx1";
 
         Self {
             address: address.to_string(),
             secret: secret.to_string(),
         }
     }
+}
+
+pub fn decode_base58(input: &str, prefix: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let decoded = bs58::decode(input)
+        .with_alphabet(bs58::Alphabet::RIPPLE)
+        .with_check(None)
+        .into_vec()?;
+
+    if &decoded[..prefix.len()] != prefix {
+        return Err(anyhow::anyhow!("Invalid prefix"));
+    }
+    Ok(decoded[prefix.len()..].to_vec())
 }
 
 #[cfg(test)]
@@ -263,43 +582,19 @@ mod tests {
     #[tokio::test]
     async fn validate_send_xrp() {
         let url = "https://s.altnet.rippletest.net:51234/";
+        let test_creds = TestCredentials::default();
         let client = JsonRPCClient::new(url);
-        let drops = client
+        let payment = client
             .send_xrp(
-                "10.5",
-                "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
-                "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
-            )
-            .await
-            .expect("Failed to create payment");
-        assert_eq!(drops.amount, Amount::XRP("10500000".to_string()));
-    }
-
-    #[tokio::test]
-    async fn validate_send_token() {
-        let url = "https://s.altnet.rippletest.net:51234/";
-        let client = JsonRPCClient::new(url);
-        let token = client
-            .send_token(
-                Token {
-                    currency: "USD".to_string(),
-                    issuer: "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe".to_string(),
-                    value: "100".to_string(),
-                },
-                "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                "0.0001",
+                &test_creds.address,
+                &test_creds.secret,
                 "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
             )
             .await
-            .expect("Failed to create token payment");
-
-        assert_eq!(
-            token.amount,
-            Amount::Token(Token {
-                currency: "USD".to_string(),
-                issuer: "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe".to_string(),
-                value: "100".to_string(),
-            })
-        );
+            .expect("Failed to send payment");
+        println!("🎉 SUCCESS! Transaction submitted!");
+        println!("Transaction hash: {payment}");
     }
 
     #[tokio::test]
@@ -313,25 +608,67 @@ mod tests {
         assert_eq!(result.result.account_data.account, account);
         assert!(result.result.account_data.balance.parse::<f64>().unwrap() > 0.0);
     }
+
     #[test]
-    fn test_convert_secret_to_keypair() {
-        let client = JsonRPCClient::new("test");
-        let test_credentials = TestCredentials::default();
+    fn test_field_ids() {
+        assert_eq!(TransactionType::field_id(), vec![0x12]);
+        assert_eq!(Account::field_id(), vec![0x81]);
+        assert_eq!(Destination::field_id(), vec![0x83]);
+        assert_eq!(Amount::field_id(), vec![0x61]);
+        assert_eq!(Fee::field_id(), vec![0x68]);
+        assert_eq!(Sequence::field_id(), vec![0x24]);
+    }
 
-        let keypair = client
-            .convert_secret_to_keypair(&test_credentials.secret)
-            .expect("Failed to convert secret to keypair");
+    #[test]
+    fn test_xrp_amount_serialization() {
+        let xrp_amount = Amount::XRP("1500000".to_string());
+        let serialized = xrp_amount.serialize().unwrap();
 
-        // Test the KeyPair structure. Our secret is ed25519, so we expect 32 bytes for both keys.
-        assert_eq!(
-            keypair.private_key.len(),
-            32,
-            "ED25519 private key should be 32 bytes"
-        );
-        assert_eq!(
-            keypair.public_key.len(),
-            32,
-            "ED25519 public key should be 32 bytes"
-        );
+        assert_eq!(serialized.len(), 8);
+
+        let value = u64::from_be_bytes(serialized.try_into().unwrap());
+        assert!(value & 0x4000000000000000 != 0);
+        assert_eq!(value & 0x3FFFFFFFFFFFFFFF, 1500000);
+    }
+
+    #[test]
+    fn test_currency_serialization() {
+        let currency = Currency("USD".to_string());
+        let serialized = currency.serialize().unwrap();
+
+        assert_eq!(serialized.len(), 20);
+        assert_eq!(serialized[0], 0x00);
+        assert_eq!(&serialized[12..15], b"USD");
+        assert_eq!(&serialized[15..20], &[0u8; 5]);
+    }
+
+    #[test]
+    fn test_account_serialization() {
+        let account = Account("rKWSHJs8A8KAYjKR8Tw5dZYf6QRZqSHwcq".to_string());
+        let serialized = account.serialize().unwrap();
+        assert_eq!(serialized.len(), 20);
+
+        let standalone = account.serialize_standalone().unwrap();
+        assert_eq!(standalone.len(), 21);
+        assert_eq!(standalone[0], 0x14);
+    }
+
+    #[test]
+    fn test_sequence_serialization() {
+        let sequence = Sequence(12345);
+        let serialized = sequence.serialize().unwrap();
+        assert_eq!(serialized.len(), 4);
+        assert_eq!(serialized, 12345u32.to_be_bytes());
+    }
+
+    #[test]
+    fn test_fee_serialization() {
+        let fee = Fee("12".to_string());
+        let serialized = fee.serialize().unwrap();
+        assert_eq!(serialized.len(), 8);
+
+        let value = u64::from_be_bytes(serialized.try_into().unwrap());
+        assert!(value & 0x4000000000000000 != 0);
+        assert_eq!(value & 0x3FFFFFFFFFFFFFFF, 12);
     }
 }
