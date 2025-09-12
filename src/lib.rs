@@ -90,7 +90,32 @@ pub struct AccountData {
     pub sequence: u32,
 }
 
-#[derive(serde::Serialize, Debug, PartialEq)]
+#[derive(serde::Serialize, Debug)]
+pub struct SubmitRequest {
+    method: String,
+    params: Vec<SubmitParams>,
+}
+
+#[derive(serde::Serialize, Debug)]
+pub struct SubmitParams {
+    tx_blob: String,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(untagged)]
+pub enum SubmitResponse {
+    Success { result: SubmitResult },
+    Error(serde_json::Value),
+}
+
+#[derive(serde::Deserialize, Debug)]
+pub struct SubmitResult {
+    pub accepted: bool,
+    pub engine_result: String,
+    pub tx_json: serde_json::Value,
+}
+
+#[derive(serde::Serialize, PartialEq, Debug, Clone)]
 pub struct Currency(String);
 
 impl Serialize for Currency {
@@ -405,11 +430,6 @@ impl XrplField for Amount {
     }
 }
 
-#[derive(Debug)]
-pub struct KeyPair {
-    pub private_key: Vec<u8>,
-    pub public_key: Vec<u8>,
-}
 
 #[derive(serde::Serialize, Clone, Copy, Debug)]
 pub enum Types {
@@ -488,7 +508,8 @@ impl JsonRPCClient {
             txn_signature: None,
         };
         let signed_payment = self.sign_payment(&payment, sender_secret)?;
-        Ok("Signed payment: ".to_string() + &signed_payment)
+        let tx = self.submit_signed_transaction(&signed_payment).await?;
+        Ok(tx)
     }
 
     pub fn sign_payment(&self, payment: &Payment, signing_secret: &str) -> anyhow::Result<String> {
@@ -509,6 +530,40 @@ impl JsonRPCClient {
         Ok(signed_hex)
     }
 
+    pub async fn submit_signed_transaction(&self, signed_blob: &str) -> anyhow::Result<String> {
+        let res = self
+            .client
+            .post(&self.url)
+            .json(&SubmitRequest {
+                method: "submit".to_string(),
+                params: vec![SubmitParams {
+                    tx_blob: signed_blob.to_string(),
+                }],
+            })
+            .send()
+            .await?;
+
+        let response = res.json().await?;
+        match response {
+            SubmitResponse::Error(err) => {
+                Err(anyhow::anyhow!("Transaction submission error: {:?}", err))
+            }
+            SubmitResponse::Success { ref result } => {
+                if (result.engine_result != "tesSUCCESS") && (result.engine_result != "terQUEUED") {
+                    return Err(anyhow::anyhow!(
+                        "Transaction submission failed: {:?}",
+                        response
+                    ));
+                }
+                let tx_hash = result.tx_json.get("hash").and_then(|h| h.as_str());
+                if let Some(hash) = tx_hash {
+                    Ok(hash.to_string())
+                } else {
+                    Err(anyhow::anyhow!("No transaction hash found in response"))
+                }
+            }
+        }
+    }
     fn signing_pubkey_from_secret(&self, secret: &str) -> anyhow::Result<Vec<u8>> {
         let sk: SigningKey = self.convert_ed25519_secret_to_signing_key(secret)?;
         let pk32 = sk.verifying_key().to_bytes();
