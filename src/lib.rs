@@ -115,6 +115,23 @@ pub struct SubmitResult {
     pub tx_json: serde_json::Value,
 }
 
+#[derive(serde::Serialize)]
+pub struct TxRequest {
+    method: String,
+    params: Vec<TxParams>,
+}
+
+#[derive(serde::Serialize)]
+pub struct TxParams {
+    transaction: String,
+    binary: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct TxResponse {
+    pub result: serde_json::Value,
+}
+
 #[derive(serde::Serialize, PartialEq, Debug, Clone)]
 pub struct Currency(String);
 
@@ -430,7 +447,6 @@ impl XrplField for Amount {
     }
 }
 
-
 #[derive(serde::Serialize, Clone, Copy, Debug)]
 pub enum Types {
     AccountID = 8,
@@ -459,6 +475,7 @@ impl JsonRPCClient {
             .send()
             .await?;
 
+        // FIX: This will fail if the response is an error
         let response: ServerInfoResponse = res.json().await?;
 
         Ok(response)
@@ -478,6 +495,7 @@ impl JsonRPCClient {
             .send()
             .await?;
 
+        // FIX: This will fail if the response is an error
         let response: AccountInfoResponse = res.json().await?;
 
         Ok(response)
@@ -510,6 +528,24 @@ impl JsonRPCClient {
         let signed_payment = self.sign_payment(&payment, sender_secret)?;
         let tx = self.submit_signed_transaction(&signed_payment).await?;
         Ok(tx)
+    }
+
+    pub async fn get_tx(&self, tx_hash: &str) -> anyhow::Result<TxResponse> {
+        let res = self
+            .client
+            .post(&self.url)
+            .json(&TxRequest {
+                method: "tx".to_string(),
+                params: vec![TxParams {
+                    transaction: tx_hash.to_string(),
+                    binary: false,
+                }],
+            })
+            .send()
+            .await?;
+
+        let response: TxResponse = res.json().await?;
+        Ok(response)
     }
 
     pub fn sign_payment(&self, payment: &Payment, signing_secret: &str) -> anyhow::Result<String> {
@@ -639,7 +675,7 @@ mod tests {
         let url = "https://s.altnet.rippletest.net:51234/";
         let test_creds = TestCredentials::default();
         let client = JsonRPCClient::new(url);
-        let payment = client
+        let tx = client
             .send_xrp(
                 "0.0001",
                 &test_creds.address,
@@ -649,7 +685,17 @@ mod tests {
             .await
             .expect("Failed to send payment");
         println!("🎉 SUCCESS! Transaction submitted!");
-        println!("Transaction hash: {payment}");
+        println!("Transaction hash: {tx}");
+
+        let tx_info = client.get_tx(&tx).await.expect("Failed to get tx info");
+        assert_eq!(tx_info.result["hash"], tx);
+        assert_eq!(tx_info.result["TransactionType"], "Payment");
+        assert_eq!(tx_info.result["Account"], test_creds.address);
+        assert_eq!(
+            tx_info.result["Destination"],
+            "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"
+        );
+        assert_eq!(tx_info.result["Amount"], "100");
     }
 
     #[tokio::test]
