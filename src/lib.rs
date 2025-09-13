@@ -1,8 +1,15 @@
+use std::str::FromStr;
+
 use ed25519_dalek::{SigningKey, ed25519::signature::SignerMut};
+use rust_decimal::Decimal;
 use sha2::{Digest, Sha512};
 
-trait Serialize {
+pub trait Serialize {
     fn serialize(&self) -> anyhow::Result<Vec<u8>>;
+}
+
+pub trait Signable {
+    fn add_signature(self, signature: TxnSignature) -> Self;
 }
 
 trait XrplField {
@@ -172,9 +179,193 @@ pub struct Payment {
     txn_signature: Option<TxnSignature>,
 }
 
+impl Signable for Payment {
+    fn add_signature(mut self, signature: TxnSignature) -> Self {
+        self.txn_signature = Some(signature);
+        self
+    }
+}
+
+impl Serialize for Payment {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        let mut fields = vec![
+            (
+                TransactionType::type_code(),
+                TransactionType::field_code(),
+                TransactionType::field_id(),
+                self.transaction_type.serialize()?,
+            ),
+            (
+                Account::type_code(),
+                Account::field_code(),
+                Account::field_id(),
+                self.account.serialize_standalone()?,
+            ),
+            (
+                Destination::type_code(),
+                Destination::field_code(),
+                Destination::field_id(),
+                self.destination.serialize_standalone()?,
+            ),
+            (
+                Sequence::type_code(),
+                Sequence::field_code(),
+                Sequence::field_id(),
+                self.sequence.serialize()?,
+            ),
+            (
+                Amount::type_code(),
+                Amount::field_code(),
+                Amount::field_id(),
+                self.amount.serialize()?,
+            ),
+            (
+                Fee::type_code(),
+                Fee::field_code(),
+                Fee::field_id(),
+                self.fee.serialize()?,
+            ),
+            (
+                SigningPubKey::type_code(),
+                SigningPubKey::field_code(),
+                SigningPubKey::field_id(),
+                self.signing_pub_key.serialize()?,
+            ),
+        ];
+
+        if let Some(ref signature) = self.txn_signature {
+            fields.push((
+                TxnSignature::type_code(),
+                TxnSignature::field_code(),
+                TxnSignature::field_id(),
+                signature.serialize()?,
+            ));
+        }
+
+        fields.sort_by_key(|(type_code, field_code, _, _)| (*type_code, *field_code));
+
+        let mut result = Vec::new();
+        for (_, _, field_id, field_data) in fields {
+            result.extend(field_id);
+            result.extend(field_data);
+        }
+
+        Ok(result)
+    }
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct TrustSet {
+    #[serde(rename = "TransactionType")]
+    transaction_type: TransactionType,
+    #[serde(rename = "Account")]
+    account: Account,
+    #[serde(rename = "Fee")]
+    fee: Fee,
+    #[serde(rename = "LimitAmount")]
+    limit_amount: LimitAmout,
+    #[serde(rename = "Sequence")]
+    sequence: Sequence,
+    #[serde(rename = "SigningPubKey")]
+    signing_pub_key: SigningPubKey,
+    #[serde(rename = "TxnSignature", skip_serializing_if = "Option::is_none")]
+    txn_signature: Option<TxnSignature>,
+}
+
+impl Signable for TrustSet {
+    fn add_signature(mut self, signature: TxnSignature) -> Self {
+        self.txn_signature = Some(signature);
+        self
+    }
+}
+
+// TrustSet is a Transaction just like Payment. Ideally we would use an enum for Transaction
+impl Serialize for TrustSet {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        let mut fields = vec![
+            (
+                TransactionType::type_code(),
+                TransactionType::field_code(),
+                TransactionType::field_id(),
+                self.transaction_type.serialize()?,
+            ),
+            (
+                Account::type_code(),
+                Account::field_code(),
+                Account::field_id(),
+                self.account.serialize_standalone()?,
+            ),
+            (
+                Fee::type_code(),
+                Fee::field_code(),
+                Fee::field_id(),
+                self.fee.serialize()?,
+            ),
+            (
+                LimitAmout::type_code(),
+                LimitAmout::field_code(),
+                LimitAmout::field_id(),
+                self.limit_amount.serialize()?,
+            ),
+            (
+                Sequence::type_code(),
+                Sequence::field_code(),
+                Sequence::field_id(),
+                self.sequence.serialize()?,
+            ),
+            (
+                SigningPubKey::type_code(),
+                SigningPubKey::field_code(),
+                SigningPubKey::field_id(),
+                self.signing_pub_key.serialize()?,
+            ),
+        ];
+
+        if let Some(ref signature) = self.txn_signature {
+            fields.push((
+                TxnSignature::type_code(),
+                TxnSignature::field_code(),
+                TxnSignature::field_id(),
+                signature.serialize()?,
+            ));
+        }
+
+        fields.sort_by_key(|(type_code, field_code, _, _)| (*type_code, *field_code));
+
+        let mut result = Vec::new();
+        for (_, _, field_id, field_data) in fields {
+            result.extend(field_id);
+            result.extend(field_data);
+        }
+
+        Ok(result)
+    }
+}
+
+#[derive(serde::Serialize, PartialEq, Clone, Debug)]
+pub struct LimitAmout(Token);
+
+impl Serialize for LimitAmout {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        self.0.serialize()
+    }
+}
+
+impl XrplField for LimitAmout {
+    fn type_code() -> u8 {
+        Types::Amount as u8
+    }
+    fn field_code() -> u8 {
+        3
+    }
+}
+
 #[derive(serde::Serialize, Clone, Copy, Debug)]
 pub enum TransactionType {
+    // Value taken from https://github.com/XRPLF/xrpl.js/blob/main/packages/ripple-binary-codec/src/enums/definitions.json
+    // TRANSACTION_TYPES
     Payment = 0,
+    TrustSet = 20,
 }
 
 impl Serialize for TransactionType {
@@ -349,79 +540,31 @@ impl XrplField for SigningPubKey {
     }
 }
 
-impl Serialize for Payment {
-    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
-        let mut fields = vec![
-            (
-                TransactionType::type_code(),
-                TransactionType::field_code(),
-                TransactionType::field_id(),
-                self.transaction_type.serialize()?,
-            ),
-            (
-                Account::type_code(),
-                Account::field_code(),
-                Account::field_id(),
-                self.account.serialize_standalone()?,
-            ),
-            (
-                Destination::type_code(),
-                Destination::field_code(),
-                Destination::field_id(),
-                self.destination.serialize_standalone()?,
-            ),
-            (
-                Sequence::type_code(),
-                Sequence::field_code(),
-                Sequence::field_id(),
-                self.sequence.serialize()?,
-            ),
-            (
-                Amount::type_code(),
-                Amount::field_code(),
-                Amount::field_id(),
-                self.amount.serialize()?,
-            ),
-            (
-                Fee::type_code(),
-                Fee::field_code(),
-                Fee::field_id(),
-                self.fee.serialize()?,
-            ),
-        ];
-
-        fields.push((
-            SigningPubKey::type_code(),
-            SigningPubKey::field_code(),
-            SigningPubKey::field_id(),
-            self.signing_pub_key.serialize()?,
-        ));
-
-        if let Some(ref signature) = self.txn_signature {
-            fields.push((
-                TxnSignature::type_code(),
-                TxnSignature::field_code(),
-                TxnSignature::field_id(),
-                signature.serialize()?,
-            ));
-        }
-
-        fields.sort_by_key(|(type_code, field_code, _, _)| (*type_code, *field_code));
-
-        let mut result = Vec::new();
-        for (_, _, field_id, field_data) in fields {
-            result.extend(field_id);
-            result.extend(field_data);
-        }
-
-        Ok(result)
-    }
-}
-
 #[derive(serde::Serialize, PartialEq, Debug, Clone)]
 pub enum Amount {
     XRP(String),
-    // Not handling Tokens and MPTs
+    Token(Token),
+}
+
+#[derive(serde::Serialize, PartialEq, Debug, Clone)]
+pub struct Token {
+    pub value: String,
+    pub currency: Currency,
+    pub issuer: Account,
+}
+
+impl Serialize for Token {
+    fn serialize(&self) -> anyhow::Result<Vec<u8>> {
+        let amount8 = encode_iou_amount_decimal(&self.value)?;
+        let currency = self.currency.serialize()?;
+        let issuer = self.issuer.serialize()?;
+
+        let mut out = Vec::with_capacity(8 + 20 + 20);
+        out.extend_from_slice(&amount8);
+        out.extend_from_slice(&currency);
+        out.extend_from_slice(&issuer);
+        Ok(out)
+    }
 }
 
 impl Serialize for Amount {
@@ -434,8 +577,67 @@ impl Serialize for Amount {
                 let serialized = drops | xrp_flag;
                 Ok(serialized.to_be_bytes().to_vec())
             }
+            Amount::Token(token) => {
+                let out = token.serialize()?;
+                Ok(out)
+            }
         }
     }
+}
+
+// This was AI generated
+fn encode_iou_amount_decimal(value_str: &str) -> anyhow::Result<[u8; 8]> {
+    const NOT_XRP_BIT: u64 = 1u64 << 63;
+    const POSITIVE_BIT: u64 = 1u64 << 62;
+    const MANTISSA_MASK: u64 = (1u64 << 54) - 1; // 0x003F_FFFF_FFFF_FFFF
+    let mut dec = Decimal::from_str(value_str)?;
+    let is_negative = dec.is_sign_negative();
+    dec.set_sign_positive(true);
+
+    if dec.is_zero() {
+        // Special zero encoding for IOUs: only NOT_XRP bit set.
+        return Ok((NOT_XRP_BIT).to_be_bytes());
+    }
+
+    // Extract coefficient (integer) and scale (decimal places): dec = coeff * 10^-scale
+    let coeff = dec.mantissa(); // i128
+    let mut exp: i32 = -(dec.scale() as i32);
+
+    // Normalize mantissa to 15–16 digits
+    // Target range: 1_000_000_000_000_000 ..= 9_999_999_999_999_999
+    let mut mant = coeff.abs();
+
+    // Upscale small mantissas
+    while mant < 1_000_000_000_000_000i128 {
+        mant *= 10;
+        exp -= 1;
+    }
+    // Downscale big mantissas with rounding half-up
+    while mant > 9_999_999_999_999_999i128 {
+        let rem = mant % 10;
+        mant /= 10;
+        if rem >= 5 {
+            mant += 1;
+        }
+        exp += 1;
+    }
+
+    // Bounds check
+    anyhow::ensure!((-96..=80).contains(&exp), "IOU exponent out of range");
+    anyhow::ensure!(
+        (1_000_000_000_000_000..=9_999_999_999_999_999).contains(&mant),
+        "IOU mantissa out of range"
+    );
+
+    // Pack bits
+    let mut v: u64 = NOT_XRP_BIT;
+    if !is_negative {
+        v |= POSITIVE_BIT;
+    } // 1 = positive, 0 = negative
+    v |= ((exp + 97) as u64) << 54;
+    v |= (mant as u64) & MANTISSA_MASK;
+
+    Ok(v.to_be_bytes())
 }
 
 impl XrplField for Amount {
@@ -525,7 +727,57 @@ impl JsonRPCClient {
             signing_pub_key: SigningPubKey(pub_key),
             txn_signature: None,
         };
-        let signed_payment = self.sign_payment(&payment, sender_secret)?;
+        let signed_payment = self.sign_tx(&payment, sender_secret)?;
+        let tx = self.submit_signed_transaction(&signed_payment).await?;
+        Ok(tx)
+    }
+
+    pub async fn trust_set(
+        &self,
+        limit: Token,
+        account: &str,
+        account_secret: &str,
+    ) -> anyhow::Result<String> {
+        let account_info = self.get_account_info(account).await?;
+
+        let pub_key = self.signing_pubkey_from_secret(account_secret)?;
+
+        let trust_set = TrustSet {
+            transaction_type: TransactionType::TrustSet,
+            account: Account(account.to_string()),
+            fee: Fee("12".to_string()),
+            limit_amount: LimitAmout(limit),
+            sequence: Sequence(account_info.result.account_data.sequence),
+            signing_pub_key: SigningPubKey(pub_key),
+            txn_signature: None,
+        };
+        let signed_trust_set = self.sign_tx(&trust_set, account_secret)?;
+        let tx = self.submit_signed_transaction(&signed_trust_set).await?;
+        Ok(tx)
+    }
+
+    pub async fn send_token(
+        &self,
+        token: Token,
+        sender: &str,
+        sender_secret: &str,
+        destination: &str,
+    ) -> anyhow::Result<String> {
+        let account = self.get_account_info(sender).await?;
+
+        let pub_key = self.signing_pubkey_from_secret(sender_secret)?;
+
+        let payment = Payment {
+            transaction_type: TransactionType::Payment,
+            account: Account(sender.to_string()),
+            destination: Destination(destination.to_string()),
+            amount: Amount::Token(token),
+            fee: Fee("12".to_string()),
+            sequence: Sequence(account.result.account_data.sequence),
+            signing_pub_key: SigningPubKey(pub_key),
+            txn_signature: None,
+        };
+        let signed_payment = self.sign_tx(&payment, sender_secret)?;
         let tx = self.submit_signed_transaction(&signed_payment).await?;
         Ok(tx)
     }
@@ -548,9 +800,14 @@ impl JsonRPCClient {
         Ok(response)
     }
 
-    pub fn sign_payment(&self, payment: &Payment, signing_secret: &str) -> anyhow::Result<String> {
+    // We should combine sign_trust_set and sign_payment into a single sign_transaction function
+    pub fn sign_tx<T: Serialize + Signable + Clone>(
+        &self,
+        tx: &T,
+        signing_secret: &str,
+    ) -> anyhow::Result<String> {
         // https://xrpl.org/docs/references/protocol/binary-format#binary-format
-        let serialized_payment = payment.serialize()?;
+        let serialized_payment = tx.serialize()?;
 
         let mut to_sign = vec![0x53, 0x54, 0x58, 0x00];
         to_sign.extend(&serialized_payment);
@@ -558,10 +815,10 @@ impl JsonRPCClient {
         let mut signing_key = self.convert_ed25519_secret_to_signing_key(signing_secret)?;
         let signature = signing_key.sign(&to_sign);
 
-        let p = Payment {
-            txn_signature: Some(TxnSignature(signature.to_bytes().to_vec())),
-            ..payment.clone()
-        };
+        let p = tx
+            .clone()
+            .add_signature(TxnSignature(signature.to_bytes().to_vec()));
+
         let signed_hex = hex::encode(p.serialize()?);
         Ok(signed_hex)
     }
@@ -625,24 +882,6 @@ impl JsonRPCClient {
     }
 }
 
-pub struct TestCredentials {
-    pub address: String,
-    pub secret: String,
-}
-
-impl Default for TestCredentials {
-    fn default() -> Self {
-        // Fresh credentials from XRPL faucet
-        let address = "raYCikrqHGFkDWrcCVmRQkLBHrzd6XPpg7";
-        let secret = "sEd7juZaeGDzkmveZLQ25isxG4Ljnx1";
-
-        Self {
-            address: address.to_string(),
-            secret: secret.to_string(),
-        }
-    }
-}
-
 pub fn decode_base58(input: &str, prefix: &[u8]) -> anyhow::Result<Vec<u8>> {
     let decoded = bs58::decode(input)
         .with_alphabet(bs58::Alphabet::RIPPLE)
@@ -657,8 +896,71 @@ pub fn decode_base58(input: &str, prefix: &[u8]) -> anyhow::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
+    pub struct TestCredentials {
+        pub address: String,
+        pub secret: String,
+    }
+
+    impl TestCredentials {
+        fn xrp_sender() -> Self {
+            Self {
+                address: "rMq9JpimJsfAG8ZLFPmGwwd7r2qmuonp9b".to_string(),
+                secret: "sEd7NntZzSKBjt72dxCcDw1PqLac96n".to_string(),
+            }
+        }
+        fn sender() -> Self {
+            // Fresh credentials from XRPL faucet
+            let address = "raYCikrqHGFkDWrcCVmRQkLBHrzd6XPpg7";
+            let secret = "sEd7juZaeGDzkmveZLQ25isxG4Ljnx1";
+
+            Self {
+                address: address.to_string(),
+                secret: secret.to_string(),
+            }
+        }
+        pub fn receiver() -> Self {
+            Self {
+                address: "rG9CYDUNR1aqsVG7gwQ5X9CkZB2iVCFguT".to_string(),
+                secret: "sEdVkEqK9d1sXUwVB56UvnFpYDqGoW3".to_string(),
+            }
+        }
+    }
+
+    async fn wait_for_tx_validation(
+        client: &JsonRPCClient,
+        tx_hash: &str,
+        max_attempts: u32,
+        delay_secs: u64,
+    ) -> anyhow::Result<serde_json::Value> {
+        for attempt in 1..=max_attempts {
+            let tx_info = client.get_tx(tx_hash).await.expect("Failed to get tx info");
+            match tx_info.result.get("validated") {
+                Some(serde_json::Value::Bool(true)) => {
+                    println!("Transaction validated!");
+                    return Ok(tx_info.result);
+                }
+                Some(serde_json::Value::Bool(false)) => {
+                    // Not validated yet, will retry
+                }
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "Unexpected response structure: {:?}",
+                        tx_info.result
+                    ));
+                }
+            }
+            println!(
+                "Attempt {attempt}/{max_attempts}: Transaction not validated yet. Retrying in {delay_secs} seconds..."
+            );
+            std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+        }
+        Err(anyhow::anyhow!(
+            "Transaction was not validated within the expected time"
+        ))
+    }
     #[tokio::test]
     async fn validate_info() {
         let url = "https://s.altnet.rippletest.net:51234/";
@@ -673,14 +975,15 @@ mod tests {
     #[tokio::test]
     async fn validate_send_xrp() {
         let url = "https://s.altnet.rippletest.net:51234/";
-        let test_creds = TestCredentials::default();
+        let sender_creds = TestCredentials::xrp_sender();
+        let receiver_creds = TestCredentials::receiver();
         let client = JsonRPCClient::new(url);
         let tx = client
             .send_xrp(
                 "0.0001",
-                &test_creds.address,
-                &test_creds.secret,
-                "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                &sender_creds.address,
+                &sender_creds.secret,
+                &receiver_creds.address,
             )
             .await
             .expect("Failed to send payment");
@@ -690,12 +993,56 @@ mod tests {
         let tx_info = client.get_tx(&tx).await.expect("Failed to get tx info");
         assert_eq!(tx_info.result["hash"], tx);
         assert_eq!(tx_info.result["TransactionType"], "Payment");
-        assert_eq!(tx_info.result["Account"], test_creds.address);
-        assert_eq!(
-            tx_info.result["Destination"],
-            "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"
-        );
+        assert_eq!(tx_info.result["Account"], sender_creds.address);
+        assert_eq!(tx_info.result["Destination"], receiver_creds.address);
         assert_eq!(tx_info.result["Amount"], "100");
+    }
+
+    #[tokio::test]
+    async fn validate_send_token() {
+        let url = "https://s.altnet.rippletest.net:51234/";
+        let sender_creds = TestCredentials::sender();
+        let receiver_creds = TestCredentials::receiver();
+        let client = JsonRPCClient::new(url);
+
+        let _trust_set_tx = client
+            .trust_set(
+                Token {
+                    value: "1000".to_string(),
+                    currency: Currency("USD".to_string()),
+                    issuer: Account(sender_creds.address.clone()),
+                },
+                &receiver_creds.address,
+                &receiver_creds.secret,
+            )
+            .await
+            .expect("Failed to set trust line");
+        println!("🎉 SUCCESS! TrustSet transaction submitted!");
+        wait_for_tx_validation(&client, &_trust_set_tx, 10, 2)
+            .await
+            .expect("Failed to validate TrustSet transaction");
+        let tx = client
+            .send_token(
+                Token {
+                    value: "0.1".to_string(),
+                    currency: Currency("USD".to_string()),
+                    issuer: Account(sender_creds.address.clone()),
+                },
+                &sender_creds.address,
+                &sender_creds.secret,
+                &receiver_creds.address,
+            )
+            .await
+            .expect("Failed to send payment");
+        println!("🎉 SUCCESS! Transaction submitted!");
+        println!("Transaction hash: {tx}");
+
+        let tx_info = client.get_tx(&tx).await.expect("Failed to get tx info");
+        assert_eq!(tx_info.result["hash"], tx);
+        assert_eq!(tx_info.result["TransactionType"], "Payment");
+        assert_eq!(tx_info.result["Account"], sender_creds.address);
+        assert_eq!(tx_info.result["Destination"], receiver_creds.address);
+        println!("Amount: {:?}", tx_info.result["Amount"]);
     }
 
     #[tokio::test]
